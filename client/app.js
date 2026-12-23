@@ -66,7 +66,7 @@ $('file').onchange=async e=>{let f=e.target.files[0];if(f)await openPDF(new Uint
 $('prev').onclick=()=>show(index-1);$('next').onclick=()=>show(index+1)
 $('minus').onclick=()=>zoom(z-.25);$('plus').onclick=()=>zoom(z+.25);$('fit').onclick=()=>zoom(1)
 $('mobile').onclick=()=>document.querySelector('address').classList.toggle('show')
-for(let id of ['pen','type'])$(id).onclick=()=>{mode=id;ink.style.cursor=id==='pen'?'crosshair':'text';for(let j of ['pen','type'])$(j).classList.toggle('on',id===j)}
+for(let id of ['pen','type','erase'])$(id).onclick=()=>{mode=id;marker.hidden=true;ink.classList.toggle('rubber',id==='erase');ink.style.cursor=id==='pen'?'crosshair':'text';for(let j of ['pen','type','erase'])$(j).classList.toggle('on',id===j)}
 function point(e){let r=ink.getBoundingClientRect();return [(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]}
 function track(i,next){
  if(!tracked()||!state.end)return
@@ -77,10 +77,52 @@ function track(i,next){
 function change(next){track(index,next);history.push([index,state.pages[index]]);future=[];state.pages[index]=next;paint();save()}
 function move(a,b){if(paused||state.end&&state.end<=Date.now()||!a.length)return;let [i,p]=a.pop();b.push([i,state.pages[i]]);track(i,p);state.pages[i]=p;save();show(i)}
 $('undo').onclick=()=>move(history,future);$('redo').onclick=()=>move(future,history)
+let erasing=null
+// Cut each polyline at the two intersections with the eraser circle.
+function eraseAt(items,x,y,w,h,r,measure){
+ const kept=[]
+ for(const item of items){
+  if(item.t){
+   const hit=item.t.split('\n').some((line,i)=>{
+    const dx=(x-item.x)*w,dy=(y-item.y)*h-i*w*.029
+    return line.length&&dx>=-2&&dx<=measure(line)+2&&dy>=-1&&dy<=w*.026
+   })
+   if(!hit)kept.push(item)
+   continue
+  }
+  let p=item.p,parts=[],line=[p[0]],cut=false
+  for(let i=1;i<p.length;i++){
+   const a=p[i-1],b=p[i],u=(a[0]-x)*w,v=(a[1]-y)*h,dx=(b[0]-a[0])*w,dy=(b[1]-a[1])*h
+   const d=dx*dx+dy*dy,q=u*dx+v*dy,k=u*u+v*v-r*r,disc=q*q-d*k
+   if(!d||disc<=0){line.push(b);continue}
+   let lo=Math.max(0,(-q-Math.sqrt(disc))/d),hi=Math.min(1,(-q+Math.sqrt(disc))/d)
+   if(lo>=hi){line.push(b);continue}
+   const at=t=>[a[0]+dx*t/w,a[1]+dy*t/h]
+   cut=true
+   if(lo>0)line.push(at(lo))
+   if(line.length>1)parts.push({p:line})
+   line=hi<1?[at(hi),b]:[]
+  }
+  if(!cut)kept.push(item)
+  else{kept.push(...parts);if(line.length>1)kept.push({p:line})}
+ }
+ return kept.length===items.length&&kept.every((a,i)=>a===items[i])?items:kept
+}
+function rub(e){
+ const op=erasing
+ if(!op||op.id!==e.pointerId||op.page!==index)return
+ const [x,y]=point(e),[a,b]=op.last,w=ink.clientWidth,h=ink.clientHeight
+ const n=Math.max(1,Math.ceil(Math.hypot((x-a)*w,(y-b)*h)/5))
+ let next=op.items,g=ink.getContext('2d')
+ for(let i=1;i<=n;i++)next=eraseAt(next,a+(x-a)*i/n,b+(y-b)*i/n,w,h,10,s=>g.measureText(s).width*w/ink.width)
+ op.last=[x,y]
+ if(next!==op.items){op.items=next;draw(ink,next,true)}
+}
 ink.onpointerdown=e=>{
  if(paused||state?.end&&state.end<=Date.now())return; if(!e.isPrimary||e.button)return
  if(!state.end&&!demoMode){toast('Нажмите «Начать тест», чтобы отвечать');return}
  editor?.blur();let [x,y]=point(e),arr=state.pages[index]
+ if(mode==='erase'){ink.setPointerCapture(e.pointerId);erasing={items:arr,page:index,id:e.pointerId,last:[x,y]};rub(e);return}
  if(mode==='pen'){ink.setPointerCapture(e.pointerId);stroke={p:[[x,y],[x+.0001,y]]};return}
  let g=ink.getContext('2d'),old=arr.findLast(a=>a.t&&a.t.split('\n').some((s,i)=>x>=a.x-.005&&x<a.x+g.measureText(s).width/ink.width+.005&&(y-a.y)*ink.height/ink.width>=i*.029-.004&&(y-a.y)*ink.height/ink.width<(i+1)*.029))
  if(old)({x,y}=old)
@@ -109,8 +151,15 @@ ink.onpointerdown=e=>{
 }
 const marker=document.createElement('div');marker.id='marker';marker.hidden=true;$('paper').append(marker)
 ink.onpointerleave=()=>marker.hidden=true
-ink.onpointermove=e=>{marker.hidden=mode!=='type'||!!editor;if(!marker.hidden){let [x,y]=point(e);Object.assign(marker.style,{left:x*100+'%',top:y*100+'%',height:ink.clientWidth*.026+'px'})}if(stroke&&e.isPrimary){stroke.p.push(point(e));draw(ink,[{p:stroke.p.slice(-2)}])}}
-ink.onlostpointercapture=()=>{if(stroke){change([...state.pages[index],stroke]);stroke=null}}
+ink.onpointermove=e=>{if(erasing)return rub(e);marker.hidden=mode!=='type'||!!editor;if(!marker.hidden){let [x,y]=point(e);Object.assign(marker.style,{left:x*100+'%',top:y*100+'%',height:ink.clientWidth*.026+'px'})}if(stroke&&e.isPrimary){stroke.p.push(point(e));draw(ink,[{p:stroke.p.slice(-2)}])}}
+ink.onpointerup=rub
+ink.onlostpointercapture=e=>{
+ if(erasing&&erasing.id===e.pointerId){
+  const op=erasing;erasing=null
+  if(op.page===index&&op.items!==state.pages[index])change(op.items)
+  return
+ }
+ if(stroke){change([...state.pages[index],stroke]);stroke=null}}
 $('finish').onclick=()=>session?modal('Сдать работу?','<p>Учитель получит ваш PDF. После отправки изменить его нельзя.</p>','Отправить учителю',asyncExport):modal('Завершить работу?','<p>Скачается PDF со всеми ответами. Передайте его учителю самостоятельно. Контроль остановится.</p><label><input style="width:auto" type=checkbox id=clear> Удалить черновик после скачивания</label>','Скачать PDF',asyncExport)
 function asyncExport(){
  editor?.blur();let clear=$('clear')?.checked;busy=true;let deadline=state.end;stop();state.end=0;tick();if(!session)save();checkScreen();if(document.fullscreenElement)document.exitFullscreen().catch(()=>{})
